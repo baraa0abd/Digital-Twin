@@ -1,11 +1,18 @@
 """Deterministic model training and held-out evaluation."""
 import warnings
+from dataclasses import dataclass
 from typing import Any
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
-from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.metrics import (
+    accuracy_score, classification_report, confusion_matrix, f1_score,
+    mean_absolute_error, mean_squared_error, r2_score,
+)
+from sklearn.model_selection import GroupShuffleSplit, train_test_split
+from pathlib import Path
+from .assets import HEALTH_STATES, AssetSpec
+from .data import load_asset_frame
 from .config import FEATURE_COLUMNS, RANDOM_STATE, REVERSE_CLASS_MAPS, validate_asset
 
 def train_random_forest(
@@ -97,3 +104,73 @@ def evaluate_model(
         "classification_report": report,
         "y_pred": y_pred,
     }
+
+
+# ---------------------------------------------------------------------------
+# Prognostics: health classifier + RUL regressor per AssetSpec
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PrognosticModels:
+    classifier: RandomForestClassifier
+    rul_regressor: RandomForestRegressor | None
+
+
+def split_frame(spec: AssetSpec, df: pd.DataFrame, test_size: float) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Hold out whole runs when the spec has a group column, so time steps of one run never leak across."""
+    if not 0 < test_size < 1:
+        raise ValueError("test_size must be between 0 and 1")
+    if spec.group_column:
+        splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=RANDOM_STATE)
+        train_idx, test_idx = next(splitter.split(df, groups=df[spec.group_column]))
+        return df.iloc[train_idx], df.iloc[test_idx]
+    # ponytail: random stratified split for UCI cycles; chronological split if drift matters.
+    return train_test_split(df, test_size=test_size, random_state=RANDOM_STATE, stratify=df["health"])
+
+
+def load_split(spec: AssetSpec, data_dir: Path, test_size: float = 0.2) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load an asset's data and return (train, test) using its leak-free strategy."""
+    frame = load_asset_frame(spec, Path(data_dir) / spec.train_file)
+    if spec.test_file:
+        return frame, load_asset_frame(spec, Path(data_dir) / spec.test_file)
+    return split_frame(spec, frame, test_size)
+
+
+def fit_prognostics(
+    spec: AssetSpec,
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+) -> tuple[PrognosticModels, dict[str, Any], tuple[np.ndarray, np.ndarray] | None]:
+    """Train on train_df, score on test_df. Returns models, JSON-safe metrics, and (rul_true, rul_pred)."""
+    features = list(spec.features)
+    classifier = RandomForestClassifier(n_estimators=100, random_state=RANDOM_STATE, class_weight="balanced", n_jobs=-1)
+    classifier.fit(train_df[features], train_df["health"])
+    y_pred = classifier.predict(test_df[features])
+    codes = sorted(HEALTH_STATES)
+    metrics: dict[str, Any] = {
+        "train_rows": len(train_df),
+        "test_rows": len(test_df),
+        "accuracy": float(accuracy_score(test_df["health"], y_pred)),
+        "macro_f1": float(f1_score(test_df["health"], y_pred, labels=codes, average="macro", zero_division=0)),
+        "confusion_matrix": confusion_matrix(test_df["health"], y_pred, labels=codes).tolist(),
+        "classification_report": classification_report(
+            test_df["health"], y_pred, labels=codes, target_names=list(HEALTH_STATES.values()), zero_division=0
+        ),
+    }
+
+    regressor, rul_eval = None, None
+    if spec.rul_column:
+        train_rul = train_df.dropna(subset=[spec.rul_column])
+        test_rul = test_df.dropna(subset=[spec.rul_column])
+        regressor = RandomForestRegressor(n_estimators=100, random_state=RANDOM_STATE, n_jobs=-1)
+        regressor.fit(train_rul[features], train_rul[spec.rul_column])
+        truth = test_rul[spec.rul_column].to_numpy()
+        pred = regressor.predict(test_rul[features])
+        metrics["rul"] = {
+            "rows": len(test_rul),
+            "mae_min": float(mean_absolute_error(truth, pred)),
+            "rmse_min": float(np.sqrt(mean_squared_error(truth, pred))),
+            "r2": float(r2_score(truth, pred)),
+        }
+        rul_eval = (truth, pred)
+    return PrognosticModels(classifier, regressor), metrics, rul_eval

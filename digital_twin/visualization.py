@@ -147,3 +147,21 @@ def run_exploratory_analysis(
     out.mkdir(parents=True, exist_ok=True)
     plot_heat_exchanger_degradation(hx_df, out / "eda_heat_exchanger.png")
     plot_pump_surge_behavior(pump_df, out / "eda_centrifugal_pump.png")
+
+
+def plot_rul_predictions(asset: str, truth, pred, save_path: Path) -> None:
+    """Scatter of predicted vs simulated RUL with the ideal y = x line."""
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.scatter(truth, pred, s=10, alpha=0.4)
+    top = max(max(truth), max(pred))
+    ax.plot([0, top], [0, top], "k--", linewidth=1, label="ideal")
+    ax.set_xlabel("Simulated RUL to performance limit (min)")
+    ax.set_ylabel("Predicted RUL (min)")
+    ax.set_title(f"{asset} - RUL on held-out data")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved RUL plot -> {save_path}")

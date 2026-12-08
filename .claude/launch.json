@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "digital-twin-web",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "digital_twin.web"],
+      "port": 8000
+    }
+  ]
+}

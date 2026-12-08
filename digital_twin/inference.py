@@ -1,7 +1,10 @@
 """Health classification using explicitly supplied trained models."""
-from typing import Mapping
+from typing import Any, Mapping
 import numpy as np
+import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
+from .assets import ALERT_LEVELS, HEALTH_STATES, AssetSpec
+from .training import PrognosticModels
 from .config import FEATURE_COLUMNS, REVERSE_CLASS_MAPS, validate_asset
 
 DIAGNOSIS_MESSAGES = {
@@ -101,3 +104,35 @@ def evaluate_asset_health(
         "diagnosis": diagnosis,
         "confidence": round(confidence, 4),
     }
+
+
+def assess_asset(spec: AssetSpec, models: PrognosticModels, reading: Mapping[str, float]) -> dict[str, Any]:
+    """Score one named sensor reading: health state, RUL, energy loss, and recommended action.
+
+    `reading` maps column names to values. It must hold every spec feature; the
+    energy reference column (e.g. clean-baseline duty) is optional.
+    """
+    missing = [name for name in spec.features if name not in reading]
+    if missing:
+        raise ValueError(f"Reading for {spec.name!r} is missing features: {missing}")
+    row = pd.DataFrame([{name: float(reading[name]) for name in spec.features}])
+    if not np.isfinite(row.to_numpy()).all():
+        raise ValueError("Features must contain only finite numeric values")
+
+    code = int(models.classifier.predict(row)[0])
+    result: dict[str, Any] = {
+        "asset": spec.name,
+        "health_code": code,
+        "health_state": HEALTH_STATES[code],
+        "alert_level": ALERT_LEVELS[code],
+        "confidence": round(float(models.classifier.predict_proba(row)[0].max()), 4),
+        "action": spec.actions[code],
+        "rul_min": None,
+        "energy_loss_kw": None,
+    }
+    if models.rul_regressor is not None:
+        result["rul_min"] = round(max(0.0, float(models.rul_regressor.predict(row)[0])), 2)
+    if spec.energy and spec.energy.reference in reading and spec.energy.actual in reading:
+        delta = spec.energy.sign * (float(reading[spec.energy.actual]) - float(reading[spec.energy.reference]))
+        result["energy_loss_kw"] = round(max(0.0, delta), 3)
+    return result
